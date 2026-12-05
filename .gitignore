@@ -35,3 +35,11 @@ model_ts*.txt
 .vscode
 _darcs
 .DS_Store
+
+datasets/
+logs/
+*.pth
+*.pt
+*.tar
+__pycache__/
+*.pyc
