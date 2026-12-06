@@ -1,0 +1,21 @@
+# MSFANet fine-tuning from ImageNet-pretrained MSFANet weights (paper Table 4, bottom half).
+# You must supply the weights: MODEL.BACKBONE.PRETRAIN_PATH (the paper does not release them).
+_BASE_: msfanet_market_scratch.yml
+
+MODEL:
+  BACKBONE:
+    PRETRAIN: True
+    PRETRAIN_PATH: /content/msfanet_imagenet.pth
+  FREEZE_LAYERS: ["backbone"]          # first epochs: train classifier only (paper)
+
+SOLVER:
+  OPT: AMSGrad                         # defined in train_net.py
+  BASE_LR: 0.0015
+  SCHED: CosineAnnealingLR
+  DELAY_EPOCHS: 0
+  ETA_MIN_LR: 0.0000001
+  FREEZE_ITERS: 1000                   # ~10 epochs on Market1501 (12936/128 ~ 101 it/epoch)
+  MAX_EPOCH: 400
+  WARMUP_ITERS: 0
+
+OUTPUT_DIR: logs/market1501/msfanet_123_pretrain

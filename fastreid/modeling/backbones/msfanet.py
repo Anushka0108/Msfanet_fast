@@ -1,320 +1,211 @@
+# encoding: utf-8
+"""
+MSFANet: Multi-Scale Focusing Attention Network (Huang et al., Appl. Sci. 2021, 11, 2010)
+Re-implementation as a fast-reid backbone.
 
+Paper -> code map
+  FA block   (Fig. 3a)  : FABlock   = 1x1 conv -> 3x3 depthwise conv -> BN -> LeakyReLU -> SE
+  SE block   (Fig. 3b)  : SEBlock   = GAP -> FC(c,c/r) -> LeakyReLU -> FC(c/r,c) -> Sigmoid -> channel-wise mul
+  MSFA block (Fig. 4)   : MSFABlock = 1x1 -> 3 branches with 1/3/5 FA blocks (RF 3/7/11)
+                          -> cross-branch averaging (Eq. 3) -> Aggregation Gate (OSNet) -> sum (Eq. 2)
+                          -> 1x1 conv -> + residual (Eq. 1) -> LeakyReLU
+  Backbone   (Fig. 1)   : 7x7 conv(64) -> avg-pool -> stage1 (1 block, 256) -> stage2 (2 blocks, 384)
+                          -> stage3 (3 blocks, 512)   ['1-2-3'];  '2-2-2' also available.
+
+Things the paper does NOT specify (my choices, marked ASSUMPTION below):
+  * SE reduction ratio r, LeakyReLU slope, AG reduction ratio, bottleneck ratio,
+    transition layers between stages, stem stride/pool kernel.
+"""
+import logging
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 
-from fastreid.layers import get_norm
-from .build import BACKBONE_REGISTRY
+from fastreid.modeling.backbones.build import BACKBONE_REGISTRY
+
+logger = logging.getLogger(__name__)
+
+LEAKY_SLOPE = 0.01  # ASSUMPTION: PyTorch default
 
 
-class ConvNormAct(nn.Module):
-    def __init__(
-        self,
-        in_channels,
-        out_channels,
-        kernel_size,
-        stride=1,
-        padding=0,
-        groups=1,
-        norm="BN",
-        activation=True
-    ):
+def _act():
+    return nn.LeakyReLU(LEAKY_SLOPE, inplace=True)
+
+
+class ConvBNAct(nn.Module):
+    def __init__(self, cin, cout, k=1, stride=1, padding=0, groups=1, act=True):
         super().__init__()
-
-        self.conv = nn.Conv2d(
-            in_channels,
-            out_channels,
-            kernel_size,
-            stride=stride,
-            padding=padding,
-            groups=groups,
-            bias=False
-        )
-
-        self.bn = get_norm(norm, out_channels)
-        self.activation = (
-            nn.LeakyReLU(0.1, inplace=True)
-            if activation else nn.Identity()
-        )
+        self.conv = nn.Conv2d(cin, cout, k, stride=stride, padding=padding,
+                              bias=False, groups=groups)
+        self.bn = nn.BatchNorm2d(cout)
+        self.act = _act() if act else nn.Identity()
 
     def forward(self, x):
-        x = self.conv(x)
-        x = self.bn(x)
-        x = self.activation(x)
-        return x
+        return self.act(self.bn(self.conv(x)))
 
 
 class SEBlock(nn.Module):
-    def __init__(self, channels, reduction=16):
+    """Squeeze-and-Excitation with LeakyReLU (Fig. 3b)."""
+
+    def __init__(self, c, reduction=16):  # ASSUMPTION: r=16 (SENet default)
         super().__init__()
-
-        hidden_channels = max(1, channels // reduction)
-
-        self.pool = nn.AdaptiveAvgPool2d(1)
-
-        self.fc1 = nn.Conv2d(
-            channels, hidden_channels, kernel_size=1
-        )
-
-        self.activation = nn.LeakyReLU(0.1, inplace=True)
-
-        self.fc2 = nn.Conv2d(
-            hidden_channels, channels, kernel_size=1
-        )
-
-        self.sigmoid = nn.Sigmoid()
+        hidden = max(c // reduction, 1)
+        self.fc1 = nn.Linear(c, hidden)
+        self.act = nn.LeakyReLU(LEAKY_SLOPE, inplace=True)
+        self.fc2 = nn.Linear(hidden, c)
 
     def forward(self, x):
-        weights = self.pool(x)
-        weights = self.fc1(weights)
-        weights = self.activation(weights)
-        weights = self.fc2(weights)
-        weights = self.sigmoid(weights)
-
-        return x * weights
+        w = x.mean(dim=(2, 3))                      # squeeze  (B, C)
+        w = torch.sigmoid(self.fc2(self.act(self.fc1(w))))
+        return x * w[:, :, None, None]              # channel-wise multiplication
 
 
 class FABlock(nn.Module):
-    def __init__(self, channels, reduction=4, norm="BN"):
+    """Focusing Attention block (Fig. 3a): 1x1 conv -> 3x3 depthwise conv -> BN -> LeakyReLU -> SE."""
+
+    def __init__(self, cin, cout, se_reduction=16):
         super().__init__()
-
-        hidden_channels = max(1, channels // reduction)
-
-        self.reduce = ConvNormAct(
-            channels,
-            hidden_channels,
-            kernel_size=1,
-            norm=norm
-        )
-
-        self.depthwise = ConvNormAct(
-            hidden_channels,
-            hidden_channels,
-            kernel_size=3,
-            padding=1,
-            groups=hidden_channels,
-            norm=norm
-        )
-
-        self.se = SEBlock(hidden_channels)
-
-        self.expand = ConvNormAct(
-            hidden_channels,
-            channels,
-            kernel_size=1,
-            norm=norm,
-            activation=False
-        )
+        self.pw = nn.Conv2d(cin, cout, 1, bias=False)
+        self.dw = nn.Conv2d(cout, cout, 3, padding=1, bias=False, groups=cout)
+        self.bn = nn.BatchNorm2d(cout)
+        self.act = _act()
+        self.se = SEBlock(cout, se_reduction)
 
     def forward(self, x):
-        x = self.reduce(x)
-        x = self.depthwise(x)
-        x = self.se(x)
-        x = self.expand(x)
-
-        return x
+        return self.se(self.act(self.bn(self.dw(self.pw(x)))))
 
 
 class AggregationGate(nn.Module):
-    def __init__(self, channels, reduction=16):
+    """OSNet's unified aggregation gate G (channel-wise gate), shared by all branches."""
+
+    def __init__(self, c, reduction=16):  # ASSUMPTION: same as OSNet
         super().__init__()
-
-        hidden_channels = max(1, channels // reduction)
-
-        self.pool = nn.AdaptiveAvgPool2d(1)
-
-        self.fc1 = nn.Conv2d(
-            channels, hidden_channels, kernel_size=1
-        )
-
-        self.relu = nn.ReLU(inplace=True)
-
-        self.fc2 = nn.Conv2d(
-            hidden_channels, channels, kernel_size=1
-        )
-
-        self.sigmoid = nn.Sigmoid()
+        hidden = max(c // reduction, 1)
+        self.fc1 = nn.Linear(c, hidden)
+        self.fc2 = nn.Linear(hidden, c)
 
     def forward(self, x):
-        weights = self.pool(x)
-        weights = self.fc1(weights)
-        weights = self.relu(weights)
-        weights = self.fc2(weights)
-        weights = self.sigmoid(weights)
-
-        return weights
+        g = x.mean(dim=(2, 3))
+        g = torch.sigmoid(self.fc2(F.relu(self.fc1(g), inplace=True)))
+        return g[:, :, None, None]
 
 
 class MSFABlock(nn.Module):
-    def __init__(self, channels, norm="BN"):
+    """Multi-Scale Focusing Attention block (Fig. 4, Eq. 1-3).
+
+    Branches have 1, 3, 5 FA blocks -> receptive fields 3, 7, 11.
+    Eq. 3: for t < T :  FA_t <- 0.5 * (FA_t + FA'_{t+1}) , FA'_{t+1} = output of the (2t-1)-th FA
+           block of branch t+1.   For t == T the branch output is used as is.
+    Each branch is then re-weighted by G (Hadamard product) and branches are summed (Eq. 2).
+    """
+
+    def __init__(self, cin, cout, bottleneck_reduction=4,
+                 branch_depths=(1, 3, 5), se_reduction=16):
         super().__init__()
-
-        self.branch1 = nn.ModuleList([
-            FABlock(channels, norm=norm)
-        ])
-
-        self.branch2 = nn.ModuleList([
-            FABlock(channels, norm=norm)
-            for _ in range(3)
-        ])
-
-        self.branch3 = nn.ModuleList([
-            FABlock(channels, norm=norm)
-            for _ in range(5)
-        ])
-
-        self.gate1 = AggregationGate(channels)
-        self.gate2 = AggregationGate(channels)
-
-        self.activation = nn.LeakyReLU(0.1, inplace=True)
+        mid = cout // bottleneck_reduction          # ASSUMPTION: OSNet's bottleneck of 4
+        self.conv1 = ConvBNAct(cin, mid, 1)
+        self.branches = nn.ModuleList(
+            [nn.ModuleList([FABlock(mid, mid, se_reduction) for _ in range(d)])
+             for d in branch_depths])
+        self.gate = AggregationGate(mid)
+        self.conv3 = nn.Sequential(nn.Conv2d(mid, cout, 1, bias=False), nn.BatchNorm2d(cout))
+        self.downsample = None
+        if cin != cout:
+            self.downsample = nn.Sequential(nn.Conv2d(cin, cout, 1, bias=False),
+                                            nn.BatchNorm2d(cout))
+        self.act = _act()
+        self.T = len(branch_depths)
 
     def forward(self, x):
         identity = x
+        x1 = self.conv1(x)
 
-        out1 = x
-        for block in self.branch1:
-            out1 = block(out1)
+        # run every branch and keep every intermediate FA output
+        outs = []
+        for branch in self.branches:
+            h, feats = x1, []
+            for fa in branch:
+                h = fa(h)
+                feats.append(h)
+            outs.append(feats)
 
-        out2 = x
-        branch2_features = []
+        fused = []
+        for t in range(self.T):                      # 0-based t  (paper's t = t+1)
+            f = outs[t][-1]
+            if t < self.T - 1:
+                # (2*t_paper - 1)-th FA block of branch t_paper+1  ->  index 2*t_paper-2 = 2*t
+                f = 0.5 * (f + outs[t + 1][2 * t])
+            fused.append(f)
 
-        for block in self.branch2:
-            out2 = block(out2)
-            branch2_features.append(out2)
-
-        out3 = x
-        branch3_features = []
-
-        for block in self.branch3:
-            out3 = block(out3)
-            branch3_features.append(out3)
-
-        fused1 = 0.5 * (
-            out1 + branch2_features[0]
-        ) * self.gate1(x)
-
-        fused2 = 0.5 * (
-            branch2_features[-1] + branch3_features[2]
-        ) * self.gate2(x)
-
-        fused3 = branch3_features[-1]
-
-        output = fused1 + fused2 + fused3
-
-        output = output + identity
-
-        return self.activation(output)
+        out = sum(self.gate(f) * f for f in fused)   # Eq. 2 with AG (Hadamard product)
+        out = self.conv3(out)
+        if self.downsample is not None:
+            identity = self.downsample(identity)
+        return self.act(out + identity)              # Eq. 1 (residual) + LeakyReLU
 
 
-class MSFANetBackbone(nn.Module):
-    def __init__(self, norm="BN"):
+class Transition(nn.Module):
+    """ASSUMPTION: OSNet-style transition (1x1 conv + 2x2 avg-pool) between stages."""
+
+    def __init__(self, c):
         super().__init__()
-
-        self.output_channels = 512
-
-        self.conv1 = ConvNormAct(
-            3,
-            64,
-            kernel_size=7,
-            stride=2,
-            padding=3,
-            norm=norm
-        )
-
-        self.avgpool = nn.AvgPool2d(
-            kernel_size=2,
-            stride=2
-        )
-
-        self.transition1 = ConvNormAct(
-            64,
-            256,
-            kernel_size=1,
-            norm=norm
-        )
-
-        self.stage1 = nn.Sequential(
-            MSFABlock(256, norm=norm)
-        )
-
-        self.transition2 = nn.Sequential(
-            nn.AvgPool2d(2, stride=2),
-            ConvNormAct(
-                256,
-                384,
-                kernel_size=1,
-                norm=norm
-            )
-        )
-
-        self.stage2 = nn.Sequential(
-            MSFABlock(384, norm=norm),
-            MSFABlock(384, norm=norm)
-        )
-
-        self.transition3 = nn.Sequential(
-            nn.AvgPool2d(2, stride=2),
-            ConvNormAct(
-                384,
-                512,
-                kernel_size=1,
-                norm=norm
-            )
-        )
-
-        self.stage3 = nn.Sequential(
-            MSFABlock(512, norm=norm),
-            MSFABlock(512, norm=norm),
-            MSFABlock(512, norm=norm)
-        )
-
-        self.conv5 = ConvNormAct(
-            512,
-            512,
-            kernel_size=1,
-            norm=norm
-        )
-
-        self._initialize_weights()
-
-    def _initialize_weights(self):
-        for module in self.modules():
-            if isinstance(module, nn.Conv2d):
-                nn.init.kaiming_normal_(
-                    module.weight,
-                    mode="fan_out",
-                    nonlinearity="leaky_relu",
-                    a=0.1
-                )
-
-                if module.bias is not None:
-                    nn.init.constant_(module.bias, 0)
-
-            elif isinstance(module, nn.BatchNorm2d):
-                nn.init.constant_(module.weight, 1)
-                nn.init.constant_(module.bias, 0)
+        self.conv = ConvBNAct(c, c, 1)
+        self.pool = nn.AvgPool2d(2, stride=2)
 
     def forward(self, x):
-        x = self.conv1(x)
-        x = self.avgpool(x)
+        return self.pool(self.conv(x))
 
-        x = self.transition1(x)
-        x = self.stage1(x)
 
-        x = self.transition2(x)
-        x = self.stage2(x)
+class MSFANet(nn.Module):
+    def __init__(self, layers=(1, 2, 3), channels=(64, 256, 384, 512)):
+        super().__init__()
+        self.stem = ConvBNAct(3, channels[0], k=7, stride=2, padding=3)
+        self.pool = nn.AvgPool2d(3, stride=2, padding=1)   # Fig. 1 "avg_pooling"
+        stages = []
+        for i, n in enumerate(layers):
+            blocks = [MSFABlock(channels[i] if j == 0 else channels[i + 1], channels[i + 1])
+                      for j in range(n)]
+            if i < len(layers) - 1:
+                blocks.append(Transition(channels[i + 1]))
+            stages.append(nn.Sequential(*blocks))
+        self.stages = nn.Sequential(*stages)
+        self.feat_dim = channels[-1]
+        self._init_params()
 
-        x = self.transition3(x)
-        x = self.stage3(x)
+    def _init_params(self):
+        for m in self.modules():
+            if isinstance(m, nn.Conv2d):
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
+            elif isinstance(m, nn.BatchNorm2d):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
+            elif isinstance(m, nn.Linear):
+                nn.init.normal_(m.weight, 0, 0.01)
+                nn.init.zeros_(m.bias)
 
-        x = self.conv5(x)
+    def forward(self, x):
+        return self.stages(self.pool(self.stem(x)))      # (B, 512, H/32, W/32) -> head does GAP
 
-        return x
+
+def _load_pretrain(model, cfg):
+    if not (cfg.MODEL.BACKBONE.PRETRAIN and cfg.MODEL.BACKBONE.PRETRAIN_PATH):
+        return
+    state = torch.load(cfg.MODEL.BACKBONE.PRETRAIN_PATH, map_location="cpu")
+    state = state.get("state_dict", state.get("model", state))
+    state = {k.replace("module.", "").replace("backbone.", ""): v for k, v in state.items()}
+    missing, unexpected = model.load_state_dict(state, strict=False)
+    logger.info("MSFANet pretrain loaded. missing=%d unexpected=%d", len(missing), len(unexpected))
 
 
 @BACKBONE_REGISTRY.register()
-def build_msfanet_backbone(cfg):
-    norm = cfg.MODEL.BACKBONE.NORM
+def build_msfanet_123_backbone(cfg):
+    model = MSFANet(layers=(1, 2, 3))
+    _load_pretrain(model, cfg)
+    return model
 
-    model = MSFANetBackbone(norm=norm)
 
+@BACKBONE_REGISTRY.register()
+def build_msfanet_222_backbone(cfg):
+    model = MSFANet(layers=(2, 2, 2))
+    _load_pretrain(model, cfg)
     return model

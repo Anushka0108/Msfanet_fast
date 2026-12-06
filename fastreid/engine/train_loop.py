@@ -5,6 +5,9 @@ https://github.com/facebookresearch/detectron2/blob/master/detectron2/engine/tra
 """
 
 import logging
+import gc
+import os
+import psutil
 import time
 import weakref
 from typing import Dict
@@ -245,7 +248,7 @@ class SimpleTrainer(TrainerBase):
         If you need accumulate gradients or something similar, you can
         wrap the optimizer with your custom `zero_grad()` method.
         """
-        self.optimizer.zero_grad()
+        self.optimizer.zero_grad(set_to_none=True)
 
         losses.backward()
 
@@ -256,6 +259,19 @@ class SimpleTrainer(TrainerBase):
         wrap the optimizer with your custom `step()` method.
         """
         self.optimizer.step()
+
+        del data
+        del loss_dict
+        del losses
+
+        if self.iter % 50 == 0:
+            gc.collect()
+            process = psutil.Process(os.getpid())
+            ram_gb = process.memory_info().rss / (1024 ** 3)
+            print(
+                f"[MEMORY] Iteration: {self.iter} | "
+                f"Process RAM: {ram_gb:.2f} GB"
+            )
         if isinstance(self.param_wrapper, ContiguousParams):
             self.param_wrapper.assert_buffer_is_valid()
 
@@ -343,7 +359,7 @@ class AMPTrainer(SimpleTrainer):
             loss_dict = self.model(data)
             losses = sum(loss_dict.values())
 
-        self.optimizer.zero_grad()
+        self.optimizer.zero_grad(set_to_none=True)
         self.grad_scaler.scale(losses).backward()
 
         self._write_metrics(loss_dict, data_time)

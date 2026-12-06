@@ -1,0 +1,87 @@
+# MSFANet '1-2-3', Market1501, trained from scratch (paper Table 4, top half).
+# Recipe: bs128, wd 5e-4, 400 epochs, lr 0.065 decayed x0.1 at 150/225/300/350 (SGD, OSNet's from-scratch recipe),
+# loss = 1.0*softmax + 0.5*TriHard, aug = flip+crop+erase+patch+autoaugment.
+_BASE_: ../Base-bagtricks.yml
+
+MODEL:
+  META_ARCHITECTURE: Baseline
+  BACKBONE:
+    NAME: build_msfanet_123_backbone      # use build_msfanet_222_backbone for '2-2-2'
+    NORM: BN
+    WITH_IBN: False
+    WITH_SE: False
+    WITH_NL: False
+    PRETRAIN: False
+    FEAT_DIM: 512
+  HEADS:
+    NAME: EmbeddingHead
+    NORM: BN
+    WITH_BNNECK: False
+    EMBEDDING_DIM: 0
+    POOL_LAYER: GlobalAvgPool
+    NECK_FEAT: before
+    CLS_LAYER: Linear
+  LOSSES:
+    NAME: ("CrossEntropyLoss", "TripletLoss",)
+    CE:
+      EPSILON: 0.0          # plain softmax loss (Eq. 4), no label smoothing
+      SCALE: 1.0            # alpha = 1
+    TRI:
+      MARGIN: 0.3           # margin not given in paper
+      HARD_MINING: True     # TriHard (Eq. 5)
+      NORM_FEAT: False
+      SCALE: 0.5            # beta = 0.5
+
+INPUT:
+  SIZE_TRAIN: [256, 128]
+  SIZE_TEST: [256, 128]
+  FLIP:
+    ENABLED: True
+  CROP:
+    ENABLED: True
+  PADDING:
+    ENABLED: True
+    SIZE: 10
+  REA:
+    ENABLED: True
+    PROB: 0.5
+  RPT:
+    ENABLED: True
+    PROB: 0.5
+  AUTOAUG:
+    ENABLED: True
+    PROB: 0.5
+  CJ:
+    ENABLED: False
+
+DATALOADER:
+  SAMPLER_TRAIN: NaiveIdentitySampler
+  NUM_INSTANCE: 4           # P=32 ids x K=4 imgs = 128 (needed by TriHard)
+  NUM_WORKERS: 4
+
+SOLVER:
+  AMP:
+    ENABLED: False
+  OPT: SGD
+  MOMENTUM: 0.9
+  MAX_EPOCH: 400
+  BASE_LR: 0.065
+  WEIGHT_DECAY: 0.0005
+  WEIGHT_DECAY_NORM: 0.0005
+  IMS_PER_BATCH: 128
+  SCHED: MultiStepLR
+  STEPS: [150, 225, 300, 350]
+  GAMMA: 0.1
+  WARMUP_FACTOR: 0.01
+  WARMUP_ITERS: 200
+  CHECKPOINT_PERIOD: 20
+
+TEST:
+  EVAL_PERIOD: 20
+  IMS_PER_BATCH: 128
+
+DATASETS:
+  NAMES: ("Market1501",)
+  TESTS: ("Market1501",)
+
+OUTPUT_DIR: logs/market1501/msfanet_123_scratch
