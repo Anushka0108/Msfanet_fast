@@ -7,7 +7,6 @@ https://github.com/facebookresearch/detectron2/blob/master/detectron2/engine/tra
 import logging
 import gc
 import os
-import psutil
 import time
 import weakref
 from typing import Dict
@@ -266,12 +265,6 @@ class SimpleTrainer(TrainerBase):
 
         if self.iter % 50 == 0:
             gc.collect()
-            process = psutil.Process(os.getpid())
-            ram_gb = process.memory_info().rss / (1024 ** 3)
-            print(
-                f"[MEMORY] Iteration: {self.iter} | "
-                f"Process RAM: {ram_gb:.2f} GB"
-            )
         if isinstance(self.param_wrapper, ContiguousParams):
             self.param_wrapper.assert_buffer_is_valid()
 
