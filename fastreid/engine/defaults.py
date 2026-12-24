@@ -8,6 +8,7 @@ The behavior of functions/classes in this file is subject to change,
 since they are meant to represent the "common default behavior" people need in their projects.
 """
 
+import csv
 import argparse
 import logging
 import os
@@ -301,6 +302,43 @@ class DefaultTrainer(TrainerBase):
 
         def test_and_save_results():
             self._last_eval_results = self.test(self.cfg, self.model)
+
+            if comm.is_main_process() and self._last_eval_results:
+                csv_path = os.path.join(
+                    self.cfg.OUTPUT_DIR,
+                    "market1501_results.csv"
+                )
+
+                file_exists = os.path.isfile(csv_path)
+
+                with open(csv_path, "a", newline="") as csvfile:
+                    fieldnames = [
+                        "Epoch",
+                        "Dataset",
+                        "Rank-1",
+                        "Rank-5",
+                        "Rank-10",
+                        "mAP",
+                        "mINP"
+                    ]
+
+                    writer = csv.DictWriter(csvfile, fieldnames=fieldnames)
+
+                    if not file_exists or os.path.getsize(csv_path) == 0:
+                        writer.writeheader()
+
+                    for dataset_name, metrics in self._last_eval_results.items():
+                        if isinstance(metrics, dict):
+                            writer.writerow({
+                                "Epoch": self.epoch + 1,
+                                "Dataset": dataset_name,
+                                "Rank-1": metrics.get("Rank-1", ""),
+                                "Rank-5": metrics.get("Rank-5", ""),
+                                "Rank-10": metrics.get("Rank-10", ""),
+                                "mAP": metrics.get("mAP", ""),
+                                "mINP": metrics.get("mINP", "")
+                            })
+
             return self._last_eval_results
 
         # Do evaluation before checkpointer, because then if it fails,

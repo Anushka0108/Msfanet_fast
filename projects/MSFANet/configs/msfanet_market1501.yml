@@ -1,0 +1,109 @@
+
+_BASE_: ../../../configs/Base-bagtricks.yml
+
+MODEL:
+  DEVICE: "cpu"
+  META_ARCHITECTURE: Baseline
+
+  BACKBONE:
+    NAME: build_msfanet_123_backbone
+    NORM: BN
+    WITH_IBN: False
+    WITH_SE: False
+    WITH_NL: False
+    PRETRAIN: False
+    PRETRAIN_PATH: ""
+    FEAT_DIM: 512
+
+  HEADS:
+    NAME: EmbeddingHead
+    NORM: BN
+    WITH_BNNECK: False
+    EMBEDDING_DIM: 0
+    POOL_LAYER: GlobalAvgPool
+    NECK_FEAT: before
+    CLS_LAYER: Linear
+
+  LOSSES:
+    NAME:
+      - CrossEntropyLoss
+      - TripletLoss
+
+    CE:
+      EPSILON: 0.0
+      SCALE: 1.0
+
+    TRI:
+      MARGIN: 0.3
+      HARD_MINING: True
+      NORM_FEAT: False
+      SCALE: 0.5
+
+INPUT:
+  SIZE_TRAIN: [256, 128]
+  SIZE_TEST: [256, 128]
+
+  FLIP:
+    ENABLED: True
+
+  CROP:
+    ENABLED: False
+
+  PADDING:
+    ENABLED: True
+    SIZE: 10
+
+  REA:
+    ENABLED: True
+    PROB: 0.5
+
+  RPT:
+    ENABLED: True
+    PROB: 0.5
+
+  AUTOAUG:
+    ENABLED: True
+    PROB: 0.5
+
+  CJ:
+    ENABLED: False
+
+DATALOADER:
+  SAMPLER_TRAIN: NaiveIdentitySampler
+  NUM_INSTANCE: 4
+  NUM_WORKERS: 2
+
+SOLVER:
+  AMP:
+    ENABLED: False
+
+  OPT: SGD
+  MOMENTUM: 0.9
+
+  MAX_EPOCH: 3
+
+  BASE_LR: 0.008125
+
+  WEIGHT_DECAY: 0.0005
+  WEIGHT_DECAY_NORM: 0.0005
+
+  IMS_PER_BATCH: 16
+
+  SCHED: MultiStepLR
+  STEPS: [150, 225, 300, 350]
+  GAMMA: 0.1
+
+  WARMUP_FACTOR: 0.01
+  WARMUP_ITERS: 200
+
+  CHECKPOINT_PERIOD: 1
+
+TEST:
+  EVAL_PERIOD: 10
+  IMS_PER_BATCH: 16
+
+DATASETS:
+  NAMES: ["Market1501"]
+  TESTS: ["Market1501"]
+
+OUTPUT_DIR: logs/market1501/msfanet_smoke_test
