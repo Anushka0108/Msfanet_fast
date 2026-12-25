@@ -247,7 +247,7 @@ class SimpleTrainer(TrainerBase):
         If you need accumulate gradients or something similar, you can
         wrap the optimizer with your custom `zero_grad()` method.
         """
-        self.optimizer.zero_grad(set_to_none=True)
+        self.optimizer.zero_grad(set_to_none=False)
 
         losses.backward()
 

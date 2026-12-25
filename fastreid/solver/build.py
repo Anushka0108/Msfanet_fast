@@ -191,21 +191,37 @@ def build_optimizer(cfg, model, contiguous=True):
 
     if contiguous:
         params = ContiguousParams(params)
+
     solver_opt = cfg.SOLVER.OPT
+
     if solver_opt == "SGD":
-        return maybe_add_freeze_layer(
+        optimizer = maybe_add_freeze_layer(
             cfg,
             maybe_add_gradient_clipping(cfg, torch.optim.SGD)
         )(
             params.contiguous() if contiguous else params,
             momentum=cfg.SOLVER.MOMENTUM,
             nesterov=cfg.SOLVER.NESTEROV,
-        ), params
+        )
+
+    elif solver_opt == "Adam":
+        optimizer = maybe_add_freeze_layer(
+            cfg,
+            maybe_add_gradient_clipping(cfg, torch.optim.Adam)
+        )(
+            params.contiguous() if contiguous else params,
+            amsgrad=True,
+        )
+
     else:
-        return maybe_add_freeze_layer(
+        optimizer = maybe_add_freeze_layer(
             cfg,
             maybe_add_gradient_clipping(cfg, getattr(torch.optim, solver_opt))
-        )(params.contiguous() if contiguous else params), params
+        )(
+            params.contiguous() if contiguous else params
+        )
+
+    return optimizer, params
 
 
 def get_default_optimizer_params(

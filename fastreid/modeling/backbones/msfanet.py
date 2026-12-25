@@ -317,7 +317,8 @@ class MSFANet(nn.Module):
                 nn.init.kaiming_normal_(
                     m.weight,
                     mode="fan_out",
-                    nonlinearity="relu"
+                    nonlinearity="leaky_relu",
+                    a=0.1
                 )
 
                 if m.bias is not None:

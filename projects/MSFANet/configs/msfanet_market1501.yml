@@ -18,10 +18,10 @@ MODEL:
   HEADS:
     NAME: EmbeddingHead
     NORM: BN
-    WITH_BNNECK: False
+    WITH_BNNECK: True
     EMBEDDING_DIM: 0
     POOL_LAYER: GlobalAvgPool
-    NECK_FEAT: before
+    NECK_FEAT: after
     CLS_LAYER: Linear
 
   LOSSES:
@@ -36,7 +36,7 @@ MODEL:
     TRI:
       MARGIN: 0.3
       HARD_MINING: True
-      NORM_FEAT: False
+      NORM_FEAT: True
       SCALE: 0.5
 
 INPUT:
@@ -77,12 +77,12 @@ SOLVER:
   AMP:
     ENABLED: False
 
-  OPT: SGD
+  OPT: Adam
   MOMENTUM: 0.9
 
   MAX_EPOCH: 3
 
-  BASE_LR: 0.008125
+  BASE_LR: 0.0003
 
   WEIGHT_DECAY: 0.0005
   WEIGHT_DECAY_NORM: 0.0005

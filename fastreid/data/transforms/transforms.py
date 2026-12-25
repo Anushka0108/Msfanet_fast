@@ -54,7 +54,7 @@ class RandomPatch(object):
           for Person Re-Identification. arXiv preprint, 2019.
     """
 
-    def __init__(self, prob_happen=0.5, pool_capacity=50000, min_sample_size=100,
+    def __init__(self, prob_happen=0.5, pool_capacity=2000, min_sample_size=100,
                  patch_min_area=0.01, patch_max_area=0.5, patch_min_ratio=0.1, prob_flip_leftright=0.5,
                  ):
         self.prob_happen = prob_happen
@@ -92,7 +92,7 @@ class RandomPatch(object):
         if w is not None and h is not None:
             x1 = random.randint(0, W - w)
             y1 = random.randint(0, H - h)
-            new_patch = img[..., y1:y1 + h, x1:x1 + w]
+            new_patch = img[..., y1:y1 + h, x1:x1 + w].clone()
             self.patchpool.append(new_patch)
 
         if len(self.patchpool) < self.min_sample_size:
