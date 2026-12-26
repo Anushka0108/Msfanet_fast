@@ -111,8 +111,6 @@ class FABlock(nn.Module):
         x = self.se(x)
         return x
 
-
-
 class AggregationGate(nn.Module):
     def __init__(self, channels, num_branches=3, reduction=16):
         super().__init__()
@@ -122,16 +120,19 @@ class AggregationGate(nn.Module):
         self.pool = nn.AdaptiveAvgPool2d(1)
         self.fc1 = nn.Conv2d(channels, hidden_channels, 1)
         self.relu = nn.ReLU(inplace=True)
-        self.fc2 = nn.Conv2d(hidden_channels, num_branches, 1)
-        self.sigmoid = nn.Sigmoid()
+        self.fc2 = nn.Conv2d(hidden_channels, num_branches * channels, 1)
 
     def forward(self, x):
         weight = self.pool(x)
         weight = self.fc1(weight)
         weight = self.relu(weight)
         weight = self.fc2(weight)
-        return self.sigmoid(weight)
 
+        weight = weight.view(
+            x.size(0), 3, x.size(1), 1, 1
+        )
+
+        return torch.softmax(weight, dim=1)
 
 class MSFABlock(nn.Module):
     def __init__(
@@ -223,9 +224,9 @@ class MSFABlock(nn.Module):
         weights = self.gate(x1)
 
         out = (
-            weights[:, 0:1] * fused1 +
-            weights[:, 1:2] * fused2 +
-            weights[:, 2:3] * fused3
+            weights[:, 0] * fused1 +
+            weights[:, 1] * fused2 +
+            weights[:, 2] * fused3
         )
 
         out = self.conv3(out)
@@ -317,8 +318,7 @@ class MSFANet(nn.Module):
                 nn.init.kaiming_normal_(
                     m.weight,
                     mode="fan_out",
-                    nonlinearity="leaky_relu",
-                    a=0.1
+                    nonlinearity="leaky_relu"
                 )
 
                 if m.bias is not None:
